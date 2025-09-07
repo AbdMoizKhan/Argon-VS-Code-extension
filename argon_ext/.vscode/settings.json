@@ -1,0 +1,22 @@
+{
+  "editor.inlineSuggest.enabled": true,
+  "editor.suggest.preview": true,
+  "editor.acceptSuggestionOnEnter": "smart",
+
+  // Argon defaults (can be changed in user/workspace settings)
+  "argon.endpoint": "http://localhost:11434",
+  "argon.model": "",
+  "argon.inlineMinChars": 2,
+  "argon.debounceMs": 60,
+  "argon.inlineFastNumPredict": 32,
+  "argon.inlineManualNumPredict": 64,
+  "argon.inlineTimeoutMs": 2400,
+  "argon.contextLines": 120,
+  "argon.contextBudget": 4000,
+
+  // Keep TypeScript happy
+  "typescript.tsdk": "node_modules/typescript/lib",
+
+  // Easier dev
+  "files.autoSave": "onFocusChange"
+}

@@ -1,0 +1,184 @@
+{
+  "name": "argon",
+  "displayName": "Argon",
+  "description": "Local offline chat + fast single-line inline completion using Ollama. Robust fenced code bubbles in chat.",
+  "version": "1.0.0",
+  "publisher": "your-name-or-org",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onCommand:argon.openOllamaPanel",
+    "onCommand:argon.triggerInline",
+    "onCommand:argon.rebuildIndex",
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "argon.openOllamaPanel",
+        "title": "Argon: Open Chat"
+      },
+      {
+        "command": "argon.triggerInline",
+        "title": "Argon: Trigger Inline Suggestion"
+      },
+      {
+        "command": "argon.rebuildIndex",
+        "title": "Argon: Rebuild Repo Index"
+      }
+      ],
+      "configuration": {
+        "title": "Argon",
+        "properties": {
+          "argon.endpoint": {
+            "type": "string",
+            "default": "http://localhost:11434",
+            "description": "Base URL for your Ollama server."
+          },
+          "argon.model": {
+            "type": "string",
+            "default": "",
+            "description": "Preferred model name (e.g. llama3.1, qwen2.5-coder, etc). Leave empty to select in UI."
+          },
+          "argon.temperature": {
+            "type": "number",
+            "default": 0.15,
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Generation temperature."
+          },
+          "argon.topK": {
+            "type": "number",
+            "default": 40,
+            "minimum": 0,
+            "description": "Top-K sampling."
+          },
+          "argon.topP": {
+            "type": "number",
+            "default": 0.9,
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Top-P nucleus sampling."
+          },
+          "argon.numPredict": {
+            "type": "number",
+            "default": 96,
+            "minimum": 1,
+            "description": "Default token budget for non-inline requests."
+          },
+          "argon.debounceMs": {
+            "type": "number",
+            "default": 60,
+            "minimum": 0,
+            "description": "Inline autosuggest debounce in ms."
+          },
+          "argon.contextLines": {
+            "type": "number",
+            "default": 120,
+            "minimum": 16,
+            "description": "How many lines above cursor to include for inline context."
+          },
+          "argon.contextBudget": {
+            "type": "number",
+            "default": 4000,
+            "minimum": 512,
+            "description": "Max characters of context prefix to send for inline."
+          },
+          "argon.indexMaxFiles": {
+            "type": "number",
+            "default": 2500,
+            "minimum": 1,
+            "description": "Max files to index for chat repo search."
+          },
+          "argon.indexChunkChars": {
+            "type": "number",
+            "default": 2000,
+            "minimum": 200,
+            "description": "Chunk size (characters) for repo indexing."
+          },
+          "argon.excludeGlobs": {
+            "type": "array",
+            "default": [
+              "**/node_modules/**",
+              "**/.git/**",
+              "**/dist/**",
+              "**/build/**",
+              "**/*.min.*",
+              "**/*.lock",
+              "**/*.svg",
+              "**/*.png",
+              "**/*.jpg",
+              "**/*.jpeg",
+              "**/*.gif",
+              "**/*.pdf"
+            ],
+            "items": { "type": "string" },
+            "description": "Globs to exclude from indexing."
+          },
+          "argon.inlineMode": {
+            "type": "string",
+            "enum": ["line", "smart-block"],
+            "default": "line",
+            "description": "Inline mode. Argon forces 'line' behavior in code, but this is kept for completeness."
+          },
+          "argon.inlineMinChars": {
+            "type": "number",
+            "default": 2,
+            "minimum": 0,
+            "description": "Minimum non-whitespace chars on the line before triggering inline."
+          },
+          "argon.inlineFastNumPredict": {
+            "type": "number",
+            "default": 32,
+            "minimum": 1,
+            "description": "Inline auto token budget."
+          },
+          "argon.inlineManualNumPredict": {
+            "type": "number",
+            "default": 64,
+            "minimum": 1,
+            "description": "Inline manual trigger token budget."
+          },
+          "argon.inlineTimeoutMs": {
+            "type": "number",
+            "default": 2400,
+            "minimum": 500,
+            "description": "Per-request timeout for inline generate."
+          },
+          "argon.inlineMaxLines": {
+            "type": "number",
+            "default": 6,
+            "minimum": 1,
+            "description": "Ceiling for small-block (kept for compatibility)."
+          },
+          "argon.inlineCtxCandidates": {
+            "type": "array",
+            "default": [4096, 2048],
+            "items": { "type": "number" },
+            "description": "Context sizes to try for inline, largest first."
+          }
+        }
+      }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js",
+    "watch": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js --watch",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "vscode:prepublish": "npm run clean && npm run build",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/vscode": "^1.92.0",
+    "esbuild": "^0.21.5",
+    "typescript": "^5.4.5",
+    "vsce": "^2.15.0"
+  }
+}

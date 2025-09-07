@@ -1,0 +1,1613 @@
+"use strict";
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// src/extension.ts
+var extension_exports = {};
+__export(extension_exports, {
+  activate: () => activate,
+  deactivate: () => deactivate
+});
+module.exports = __toCommonJS(extension_exports);
+var vscode = __toESM(require("vscode"));
+var import_node_child_process = require("node:child_process");
+var import_node_util = require("node:util");
+var http = __toESM(require("http"));
+var https = __toESM(require("https"));
+var import_url = require("url");
+var path = __toESM(require("node:path"));
+var os = __toESM(require("node:os"));
+var pExecFile = (0, import_node_util.promisify)(import_node_child_process.execFile);
+var out = vscode.window.createOutputChannel("Argon");
+var info = (m) => out.appendLine(`[INFO] ${m}`);
+var HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8 });
+var HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 8 });
+var CFG = {
+  endpoint: () => vscode.workspace.getConfiguration("argon").get("endpoint") ?? "http://localhost:11434",
+  configuredModel: () => vscode.workspace.getConfiguration("argon").get("model") ?? "",
+  temperature: () => vscode.workspace.getConfiguration("argon").get("temperature") ?? 0.15,
+  topK: () => vscode.workspace.getConfiguration("argon").get("topK") ?? 40,
+  topP: () => vscode.workspace.getConfiguration("argon").get("topP") ?? 0.9,
+  // ---------- SPEED TUNING ----------
+  debounceMs: () => vscode.workspace.getConfiguration("argon").get("debounceMs") ?? 40,
+  // ---------- Repo search (chat context) ----------
+  indexMaxFiles: () => vscode.workspace.getConfiguration("argon").get("indexMaxFiles") ?? 2500,
+  indexChunkChars: () => vscode.workspace.getConfiguration("argon").get("indexChunkChars") ?? 2e3,
+  excludeGlobs: () => vscode.workspace.getConfiguration("argon").get("excludeGlobs") ?? [
+    "**/node_modules/**",
+    "**/.git/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/*.min.*",
+    "**/*.lock",
+    "**/*.svg",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.jpeg",
+    "**/*.gif",
+    "**/*.pdf"
+  ],
+  // ---------- Inline controls ----------
+  inlineMode: () => "line",
+  inlineMinChars: () => vscode.workspace.getConfiguration("argon").get("inlineMinChars") ?? 1,
+  inlineNumPredict: () => vscode.workspace.getConfiguration("argon").get("inlineNumPredict") ?? 48,
+  inlineCtxCandidates: () => vscode.workspace.getConfiguration("argon").get("inlineCtxCandidates") ?? [128e3, 65536, 32768, 16384, 8192, 4096]
+};
+var CTX_CANDIDATES = [128e3, 65536, 32768, 16384, 8192, 4096];
+var CHARS_PER_TOKEN = 4;
+var CHAT_MEMORY_BUDGET = 128e3 * CHARS_PER_TOKEN;
+var SYSTEM_RULES = [
+  "System:",
+  "\u2022 When code is asked, emit a fenced code block immediately and stream it.",
+  "\u2022 Explanations follow after the code.",
+  "\u2022 Provide complete, runnable code (no placeholders).",
+  "\u2022 Use pip3/python3 in run instructions when needed."
+].join("\n");
+var GS_SELECTED_MODEL_KEY = "argon.selectedModel";
+var GS_ACTIVE_ENDPOINT_KEY = "argon.activeEndpoint";
+var activeEndpoint = null;
+var statusItem;
+function httpMod(u) {
+  return u.protocol === "https:" ? https : http;
+}
+function agentFor(u) {
+  return u.protocol === "https:" ? HTTPS_AGENT : HTTP_AGENT;
+}
+function postJsonNoTimeout(urlStr, body, abort) {
+  const u = new import_url.URL(urlStr);
+  const mod = httpMod(u);
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      {
+        method: "POST",
+        hostname: u.hostname,
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        headers: {
+          "content-type": "application/json",
+          "content-length": payload.length
+        },
+        agent: agentFor(u)
+      },
+      (res) => {
+        const chunks = [];
+        res.on(
+          "data",
+          (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d)))
+        );
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+          }
+          resolve({
+            ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300,
+            status: res.statusCode ?? 0,
+            json
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (abort) {
+      const onAbort = () => {
+        try {
+          req.destroy(new Error("aborted"));
+        } catch {
+        }
+      };
+      if (abort.aborted) onAbort();
+      else abort.addEventListener("abort", onAbort, { once: true });
+    }
+    req.write(payload);
+    req.end();
+  });
+}
+var uniq = (a) => Array.from(new Set(a));
+function setActiveEndpoint(ctx, ep) {
+  activeEndpoint = ep;
+  ctx.globalState.update(GS_ACTIVE_ENDPOINT_KEY, ep);
+  refreshStatusBar(ctx);
+  info(`Active endpoint set to: ${ep}`);
+}
+function getActiveEndpoint(ctx) {
+  return activeEndpoint || (ctx.globalState.get(GS_ACTIVE_ENDPOINT_KEY) ?? "") || process.env.OLLAMA_HOST || CFG.endpoint();
+}
+async function tryTags(ep) {
+  try {
+    const list = await new Promise((resolve) => {
+      const u = new import_url.URL(`${ep}/api/tags`);
+      const mod = httpMod(u);
+      const req = mod.request(
+        { method: "GET", hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80), path: u.pathname + u.search, headers: { accept: "application/json" }, agent: agentFor(u) },
+        (res) => {
+          const chunks = [];
+          res.on("data", (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d))));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            try {
+              resolve(JSON.parse(text));
+            } catch {
+              resolve(text);
+            }
+          });
+        }
+      );
+      req.on("error", () => resolve([]));
+      req.end();
+    });
+    if (list && typeof list === "object" && Array.isArray(list.models)) {
+      return list.models.map((m) => m?.name).filter(Boolean);
+    }
+    if (Array.isArray(list)) {
+      return list.map((x) => typeof x === "string" ? x : x?.name).filter(Boolean);
+    }
+  } catch {
+  }
+  try {
+    const { ok, json } = await postJsonNoTimeout(`${ep}/api/tags`, {});
+    if (ok && json && Array.isArray(json.models)) {
+      return json.models.map((m) => m?.name).filter(Boolean);
+    }
+  } catch {
+  }
+  return [];
+}
+function winExeCandidates() {
+  const list = [];
+  const user = process.env.USERPROFILE || "";
+  const local = process.env.LOCALAPPDATA || "";
+  list.push("ollama.exe", "ollama");
+  if (user)
+    list.push(path.join(user, "scoop", "apps", "ollama", "current", "ollama.exe"));
+  list.push(path.join("C:\\ProgramData", "chocolatey", "bin", "ollama.exe"));
+  if (local) list.push(path.join(local, "Programs", "Ollama", "ollama.exe"));
+  list.push("C:\\Program Files\\Ollama\\ollama.exe");
+  list.push("C:\\Program Files\\Ollama\\bin\\ollama.exe");
+  return uniq(list);
+}
+async function findOllamaExePathsWindows() {
+  const found = /* @__PURE__ */ new Set();
+  async function add(arg) {
+    try {
+      (await pExecFile("where", [arg])).stdout.trim().split(/\r?\n/).filter(Boolean).forEach((p) => found.add(p.trim()));
+    } catch {
+    }
+  }
+  await add("ollama.exe");
+  await add("ollama");
+  for (const c of winExeCandidates()) found.add(c);
+  return Array.from(found);
+}
+function posixExeCandidates() {
+  const list = [];
+  list.push("/opt/homebrew/bin/ollama");
+  list.push("/usr/local/bin/ollama");
+  list.push("/usr/bin/ollama");
+  list.push("/opt/ollama/bin/ollama");
+  list.push("ollama");
+  return uniq(list);
+}
+async function findOllamaExePathsPosix() {
+  const found = /* @__PURE__ */ new Set();
+  try {
+    const whichOut = (await pExecFile("which", ["-a", "ollama"])).stdout.trim();
+    if (whichOut) {
+      for (const p of whichOut.split(/\r?\n/)) if (p) found.add(p.trim());
+    }
+  } catch {
+  }
+  for (const c of posixExeCandidates()) found.add(c);
+  return Array.from(found);
+}
+async function execListJSON(exe) {
+  try {
+    const out2 = (await pExecFile(exe, ["list", "--json"])).stdout.trim();
+    if (!out2) return [];
+    return out2.split(/\r?\n/).map((l) => {
+      try {
+        return JSON.parse(l)?.name;
+      } catch {
+        return "";
+      }
+    }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+async function execListTable(exe) {
+  try {
+    const out2 = (await pExecFile(exe, ["list"])).stdout.trim();
+    if (!out2) return [];
+    const lines = out2.split(/\r?\n/);
+    const startIdx = /^\s*NAME\s+/i.test(lines[0]) ? 1 : 0;
+    return lines.slice(startIdx).map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+var triedServe = false;
+function tryStartServe(exe) {
+  if (triedServe) return;
+  try {
+    const cp = (0, import_node_child_process.spawn)(exe, ["serve"], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    });
+    cp.unref();
+    info(`Attempted to start daemon via "${exe} serve"`);
+  } catch (e) {
+    info(`Failed to spawn "${exe} serve": ${e?.message ?? e}`);
+  }
+  triedServe = true;
+}
+async function listViaCLIWindows() {
+  let started = false;
+  const paths = await findOllamaExePathsWindows();
+  for (const exe of paths) {
+    let names = await execListJSON(exe);
+    if (!names.length) names = await execListTable(exe);
+    if (names.length) return { models: uniq(names), started };
+    if (!started) {
+      tryStartServe(exe);
+      started = true;
+      await new Promise((r) => setTimeout(r, 2500));
+      names = await execListJSON(exe);
+      if (!names.length) names = await execListTable(exe);
+      if (names.length) return { models: uniq(names), started };
+    }
+  }
+  if (os.platform() === "win32") {
+    try {
+      const outWsl = (await pExecFile("wsl.exe", [
+        "-e",
+        "bash",
+        "-lc",
+        "ollama list --json || true"
+      ])).stdout.trim();
+      const names = outWsl.split(/\r?\n/).map((l) => {
+        try {
+          return JSON.parse(l)?.name;
+        } catch {
+          return "";
+        }
+      }).filter(Boolean);
+      if (names.length) return { models: uniq(names), started };
+    } catch {
+    }
+  }
+  return { models: [], started };
+}
+async function listViaCLINonWindows() {
+  let started = false;
+  const paths = await findOllamaExePathsPosix();
+  for (const exe of paths) {
+    let names = await execListJSON(exe);
+    if (!names.length) names = await execListTable(exe);
+    if (names.length) return { models: uniq(names), started };
+    if (!started) {
+      tryStartServe(exe);
+      started = true;
+      await new Promise((r) => setTimeout(r, 2500));
+      names = await execListJSON(exe);
+      if (!names.length) names = await execListTable(exe);
+      if (names.length) return { models: uniq(names), started };
+    }
+  }
+  return { models: [], started };
+}
+async function pingVersion(ep) {
+  try {
+    const u = new import_url.URL(`${ep}/api/version`);
+    const mod = httpMod(u);
+    const ok = await new Promise((resolve) => {
+      const req = mod.request(
+        { method: "GET", hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80), path: u.pathname + u.search, headers: { accept: "application/json" }, agent: agentFor(u) },
+        (res) => {
+          resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 500);
+        }
+      );
+      req.on("error", () => resolve(false));
+      req.end();
+    });
+    return ok;
+  } catch {
+    return false;
+  }
+}
+async function waitForOllamaReady(ep, tries = 6, delayMs = 350) {
+  for (let i = 0; i < tries; i++) {
+    if (await pingVersion(ep)) return true;
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return false;
+}
+async function autodetectEndpointAndModels(ctx) {
+  const httpCandidates = uniq(
+    [
+      process.env.OLLAMA_HOST,
+      CFG.endpoint(),
+      "http://127.0.0.1:11434",
+      "http://localhost:11434",
+      "http://host.docker.internal:11434"
+    ].filter(Boolean)
+  );
+  info(`HTTP candidates: ${httpCandidates.join(" | ")}`);
+  for (const ep of httpCandidates) {
+    try {
+      const ready = await waitForOllamaReady(ep);
+      if (!ready) continue;
+      const ms = await tryTags(ep);
+      if (ms.length) {
+        setActiveEndpoint(ctx, ep);
+        return { endpoint: ep, models: ms };
+      }
+    } catch {
+    }
+  }
+  const isWin = os.platform() === "win32";
+  const viaCli = isWin ? await listViaCLIWindows() : await listViaCLINonWindows();
+  const { models, started } = viaCli;
+  if (models.length) {
+    if (started) {
+      for (const ep of httpCandidates) {
+        try {
+          const ready = await waitForOllamaReady(ep, 10, 350);
+          if (!ready) continue;
+          const ms = await tryTags(ep);
+          if (ms.length) {
+            setActiveEndpoint(ctx, ep);
+            return { endpoint: ep, models: ms };
+          }
+        } catch {
+        }
+      }
+    }
+    if (!activeEndpoint) setActiveEndpoint(ctx, CFG.endpoint());
+    return { endpoint: null, models };
+  }
+  return { endpoint: null, models: [] };
+}
+function baseGenOptions(numPredict) {
+  const o = {
+    temperature: CFG.temperature(),
+    top_k: CFG.topK(),
+    top_p: CFG.topP(),
+    repeat_penalty: 1.15,
+    repeat_last_n: 256,
+    mirostat: 0
+  };
+  if (typeof numPredict === "number") o.num_predict = numPredict;
+  return o;
+}
+async function ollamaGenerateNoTimeoutOnce(ep, model, prompt, numPredict, stops, numCtx, signal) {
+  const opts = { ...baseGenOptions(numPredict), num_ctx: numCtx };
+  if (stops && stops.length) opts.stop = stops;
+  const body = { model, prompt, stream: false, options: opts };
+  const { ok, status, json } = await postJsonNoTimeout(`${ep}/api/generate`, body, signal);
+  if (!ok) throw new Error(`Ollama error ${status}`);
+  return json?.response ?? "";
+}
+async function generateNoTimeoutWithCtxFallback(ctx, prompt, model, signal, numPredict, stops, ctxLadder) {
+  let lastErr = new Error("failed");
+  const ep = getActiveEndpoint(ctx);
+  const ladder = ctxLadder && ctxLadder.length ? ctxLadder : CTX_CANDIDATES;
+  for (const numCtx of ladder) {
+    try {
+      const text = await ollamaGenerateNoTimeoutOnce(
+        ep,
+        model,
+        prompt,
+        numPredict,
+        stops,
+        numCtx,
+        signal
+      );
+      return text;
+    } catch (e) {
+      lastErr = e;
+      if (signal?.aborted) break;
+    }
+  }
+  throw lastErr;
+}
+var INDEX_VERSION = 1;
+function wsRoot() {
+  const f = vscode.workspace.workspaceFolders;
+  return f && f.length ? f[0] : void 0;
+}
+function relFromRootOrName(root, uri) {
+  if (root) return path.relative(root, uri.fsPath).replace(/\\/g, "/");
+  if (uri.scheme === "untitled")
+    return `untitled-${path.basename(uri.path) || "1"}`;
+  return path.basename(uri.fsPath);
+}
+async function saveIndex(ctx, idx) {
+  const uri = vscode.Uri.joinPath(ctx.globalStorageUri, "argon-index.json");
+  await vscode.workspace.fs.createDirectory(ctx.globalStorageUri);
+  await vscode.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(idx)));
+}
+async function readIndex(ctx) {
+  try {
+    const uri = vscode.Uri.joinPath(ctx.globalStorageUri, "argon-index.json");
+    const buf = await vscode.workspace.fs.readFile(uri);
+    const obj = JSON.parse(Buffer.from(buf).toString("utf8"));
+    if (obj?.version === INDEX_VERSION) return obj;
+  } catch {
+  }
+  return null;
+}
+async function rebuildIndex(ctx, progress) {
+  const root = wsRoot();
+  const rootPath = root?.uri.fsPath;
+  const chunks = [];
+  let processed = 0;
+  if (root) {
+    const exclude = CFG.excludeGlobs();
+    const maxFiles = CFG.indexMaxFiles();
+    const chunkChars = CFG.indexChunkChars();
+    const files = await vscode.workspace.findFiles(
+      "**/*",
+      `{${exclude.join(",")}}`,
+      maxFiles
+    );
+    for (const f of files) {
+      try {
+        const buf = await vscode.workspace.fs.readFile(f);
+        const txt = Buffer.from(buf).toString("utf8");
+        if (!txt.trim()) continue;
+        if (txt.length > 5e5) continue;
+        let start = 0;
+        while (start < txt.length) {
+          const endTarget = Math.min(start + chunkChars, txt.length);
+          let end = endTarget;
+          const slice = txt.slice(start, end);
+          const lastNL = slice.lastIndexOf("\n");
+          if (lastNL > 300 && start + lastNL + 1 < txt.length)
+            end = start + lastNL + 1;
+          const chunkText = txt.slice(start, end);
+          const before = txt.slice(0, start);
+          const startLine = before.split("\n").length;
+          const endLine = startLine + chunkText.split("\n").length - 1;
+          chunks.push({
+            file: relFromRootOrName(rootPath, f),
+            start,
+            end,
+            text: chunkText,
+            lines: [startLine + 1, endLine + 1]
+          });
+          start = end;
+        }
+        processed++;
+        progress?.report?.({
+          message: `Reading files (${processed}/${files.length})`
+        });
+      } catch {
+      }
+    }
+  }
+  const df = {};
+  const tok = (s) => s.toLowerCase().replace(/[^\w]+/g, " ").split(/\s+/).filter(Boolean);
+  for (const c of chunks) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const t of tok(c.text)) seen.add(t);
+    for (const t of seen) df[t] = (df[t] ?? 0) + 1;
+  }
+  const idf = {};
+  const N = chunks.length || 1;
+  for (const [t, n] of Object.entries(df))
+    idf[t] = Math.log((N + 1) / (n + 1)) + 1;
+  await saveIndex(ctx, {
+    version: INDEX_VERSION,
+    createdAt: Date.now(),
+    workspaceFolder: rootPath || "",
+    chunks,
+    idf
+  });
+}
+async function ensureIndex(ctx) {
+  return await readIndex(ctx) || (await rebuildIndex(ctx), await readIndex(ctx));
+}
+function editorBeside(panel) {
+  const all = vscode.window.visibleTextEditors;
+  if (!all.length) return vscode.window.activeTextEditor ?? null;
+  const chatCol = panel.viewColumn ?? vscode.ViewColumn.Beside;
+  const preferredCol = typeof chatCol === "number" ? chatCol - 1 : void 0;
+  let pick = all.find((e) => e.viewColumn === preferredCol) || all.find((e) => e.viewColumn !== chatCol);
+  return pick || vscode.window.activeTextEditor || null;
+}
+function visibleSnippetFromEditor(ed) {
+  const doc = ed.document;
+  const root = wsRoot()?.uri.fsPath;
+  let startLine = 0;
+  let endLine = Math.max(0, doc.lineCount - 1);
+  if (ed.visibleRanges && ed.visibleRanges.length > 0) {
+    const r = ed.visibleRanges[0];
+    startLine = r.start.line;
+    endLine = Math.min(r.end.line, doc.lineCount - 1);
+  }
+  const start = new vscode.Position(startLine, 0);
+  const end = new vscode.Position(
+    endLine,
+    doc.lineAt(endLine).text.length
+  );
+  const text = doc.getText(new vscode.Range(start, end));
+  return {
+    file: relFromRootOrName(root, doc.uri),
+    lines: [startLine + 1, endLine + 1],
+    text,
+    score: 1
+  };
+}
+async function gatherFromAdjacent(panel) {
+  const ed = editorBeside(panel) ?? vscode.window.activeTextEditor;
+  if (!ed) return { citations: [], contextBlock: "" };
+  const s = visibleSnippetFromEditor(ed);
+  const clip = (u) => u.length > 1200 ? u.slice(0, 1200) + "\n\u2026" : u;
+  const ctxText = `[1] ${s.file}:${s.lines[0]}-${s.lines[1]}
+${clip(s.text)}`;
+  return { citations: [{ id: 1, file: s.file, lines: s.lines }], contextBlock: `Active editor context:
+${ctxText}` };
+}
+async function searchSnippets(ctx, query, k = 8) {
+  const idx = await ensureIndex(ctx);
+  if (!idx) return [];
+  const toks = query.toLowerCase().replace(/[^\w]+/g, " ").split(/\s+/).filter(Boolean);
+  const idf = idx.idf ?? {};
+  const tf = (text) => {
+    const bag = {};
+    for (const t of text.toLowerCase().replace(/[^\w]+/g, " ").split(/\s+/).filter(Boolean)) bag[t] = (bag[t] ?? 0) + 1;
+    let s = 0;
+    for (const t of toks) s += (bag[t] ?? 0) * (idf[t] ?? 1);
+    return s;
+  };
+  const scored = idx.chunks.map((c) => ({ c, score: tf(c.text) })).sort((a, b) => b.score - a.score).slice(0, k);
+  const uniqBy = /* @__PURE__ */ new Set();
+  const res = [];
+  for (const { c } of scored) {
+    const key = `${c.file}:${c.lines[0]}-${c.lines[1]}`;
+    if (!uniqBy.has(key)) {
+      uniqBy.add(key);
+      res.push({ file: c.file, lines: c.lines, text: c.text, score: 1 });
+    }
+  }
+  return res;
+}
+async function gatherFallback(ctx, userText) {
+  const top = await searchSnippets(ctx, userText, 6);
+  const clip = (s) => s.length > 1200 ? s.slice(0, 1200) + "\n\u2026" : s;
+  const ctxText = top.map((s, i) => `[${i + 1}] ${s.file}:${s.lines[0]}-${s.lines[1]}
+${clip(s.text)}`).join("\n\n");
+  return { citations: top.map((s, i) => ({ id: i + 1, file: s.file, lines: s.lines })), contextBlock: ctxText ? `Relevant repository context:
+${ctxText}
+
+Use these snippets when answering and cite them as [n].` : "" };
+}
+function activate(context) {
+  out.show(true);
+  activeEndpoint = context.globalState.get(GS_ACTIVE_ENDPOINT_KEY) ?? null;
+  (async () => {
+    const cfg = vscode.workspace.getConfiguration("editor");
+    const enabled = cfg.get("inlineSuggest.enabled") ?? false;
+    if (!enabled) await cfg.update("inlineSuggest.enabled", true, true);
+  })();
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "argon.openOllamaPanel",
+      () => openChatPanel(context)
+    )
+  );
+  statusItem = vscode.window.createStatusBarItem(
+    vscode.StatusBarAlignment.Right,
+    1
+  );
+  statusItem.name = "Argon";
+  statusItem.tooltip = "Argon chat & inline completion";
+  statusItem.command = "argon.openOllamaPanel";
+  refreshStatusBar(context);
+  context.subscriptions.push(statusItem);
+  const selector = [{ scheme: "file" }, { scheme: "untitled" }];
+  context.subscriptions.push(
+    vscode.languages.registerInlineCompletionItemProvider(
+      selector,
+      new ArgonInlineCompletionProvider(context)
+    )
+  );
+  vscode.workspace.fs.createDirectory(context.globalStorageUri).then(() => void 0);
+  (async () => {
+    try {
+      const { endpoint, models } = await autodetectEndpointAndModels(context);
+      if (endpoint) setActiveEndpoint(context, endpoint);
+      if (!currentModel(context) && models.length) {
+        setCurrentModel(context, models[0]);
+        info(`Selected default model: ${models[0]}`);
+      }
+      info(`Initial models detected: ${models.length}`);
+    } catch (e) {
+      info(`Autodetect failed: ${e?.message ?? e}`);
+    }
+  })();
+}
+function deactivate() {
+}
+function currentModel(ctx) {
+  return (ctx.globalState.get(GS_SELECTED_MODEL_KEY) ?? "") || CFG.configuredModel();
+}
+function setCurrentModel(ctx, model) {
+  if (model) ctx.globalState.update(GS_SELECTED_MODEL_KEY, model);
+  refreshStatusBar(ctx);
+}
+function refreshStatusBar(ctx) {
+  if (!statusItem) return;
+  const m = currentModel(ctx);
+  const ep = getActiveEndpoint(ctx);
+  const host = (() => {
+    try {
+      const u = new import_url.URL(ep);
+      return u.host;
+    } catch {
+      return ep;
+    }
+  })();
+  statusItem.text = m ? `$(sparkle) Argon: ${m} @ ${host}` : `$(sparkle) Argon @ ${host}`;
+  statusItem.show();
+}
+var ArgonInlineCompletionProvider = class {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  lastCtrl;
+  lastSig;
+  timer;
+  async provideInlineCompletionItems(doc, pos, _context, token) {
+    if (doc.languageId === "plaintext") return;
+    const model = currentModel(this.ctx);
+    if (!model) {
+      return new vscode.InlineCompletionList([
+        new vscode.InlineCompletionItem(
+          "// Select a model in Argon (status bar) to enable completions.",
+          new vscode.Range(pos, pos)
+        )
+      ]);
+    }
+    const lineText = doc.lineAt(pos.line).text;
+    const left = lineText.slice(0, pos.character);
+    const wholeLineBlank = lineText.trim().length === 0;
+    if (!wholeLineBlank && left.trim().length < CFG.inlineMinChars()) {
+      return;
+    }
+    if (_context.triggerKind === vscode.InlineCompletionTriggerKind.Automatic) {
+      if (this.timer) clearTimeout(this.timer);
+      return await new Promise(
+        (resolve) => {
+          this.timer = setTimeout(async () => {
+            resolve(await this.run(doc, pos, token, wholeLineBlank));
+          }, CFG.debounceMs());
+        }
+      );
+    }
+    return this.run(doc, pos, token, wholeLineBlank);
+  }
+  async run(doc, pos, token, wholeLineBlank) {
+    const sig = `${doc.uri.toString()}@${doc.version}:${pos.line}:${pos.character}`;
+    if (this.lastSig && this.lastSig !== sig) {
+      this.lastCtrl?.abort();
+    }
+    this.lastSig = sig;
+    const controller = new AbortController();
+    token.onCancellationRequested(() => controller.abort());
+    this.lastCtrl = controller;
+    const firstPredict = wholeLineBlank ? Math.max(CFG.inlineNumPredict(), 120) : CFG.inlineNumPredict();
+    const { prompt, suffix, cacheId, lang, currentLeft } = buildWholeFileLinePrompt(
+      this.ctx,
+      doc,
+      pos,
+      wholeLineBlank,
+      /*aggressive*/
+      false
+    );
+    if (token.isCancellationRequested) return;
+    const hit = INLINE_CACHE.get(cacheId);
+    const now = Date.now();
+    if (hit && now - hit.at < INLINE_CACHE_TTL_MS) {
+      const cleaned = shapeInlineOutput(hit.text, suffix, lang, currentLeft);
+      if (cleaned) {
+        return new vscode.InlineCompletionList([
+          new vscode.InlineCompletionItem(cleaned, new vscode.Range(pos, pos))
+        ]);
+      }
+    }
+    const stopsPass1 = wholeLineBlank ? void 0 : buildStopsForInline();
+    try {
+      const raw1 = await generateNoTimeoutWithCtxFallback(
+        this.ctx,
+        prompt,
+        currentModel(this.ctx),
+        controller.signal,
+        firstPredict,
+        stopsPass1,
+        CFG.inlineCtxCandidates()
+      );
+      INLINE_CACHE.set(cacheId, { at: now, text: raw1 });
+      const cleaned1 = shapeInlineOutput(raw1, suffix, lang, currentLeft);
+      if (cleaned1) {
+        return new vscode.InlineCompletionList([
+          new vscode.InlineCompletionItem(cleaned1, new vscode.Range(pos, pos))
+        ]);
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e ?? "");
+      if (!controller.signal.aborted && !/aborted/i.test(msg)) {
+        info(`Inline request failed: ${msg}`);
+      }
+    }
+    if (controller.signal.aborted) return;
+    try {
+      const { prompt: prompt2 } = buildWholeFileLinePrompt(
+        this.ctx,
+        doc,
+        pos,
+        wholeLineBlank,
+        /*aggressive*/
+        true
+      );
+      const raw2 = await generateNoTimeoutWithCtxFallback(
+        this.ctx,
+        prompt2,
+        currentModel(this.ctx),
+        controller.signal,
+        Math.max(firstPredict, 144),
+        void 0,
+        CFG.inlineCtxCandidates()
+      );
+      INLINE_CACHE.set(cacheId, { at: now, text: raw2 });
+      const cleaned2 = shapeInlineOutput(raw2, suffix, lang, currentLeft);
+      if (cleaned2) {
+        return new vscode.InlineCompletionList([
+          new vscode.InlineCompletionItem(cleaned2, new vscode.Range(pos, pos))
+        ]);
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e ?? "");
+      if (!controller.signal.aborted && !/aborted/i.test(msg)) {
+        info(`Inline pass2 failed: ${msg}`);
+      }
+    }
+    if (controller.signal.aborted) return;
+    try {
+      const raw3 = await generateNoTimeoutWithCtxFallback(
+        this.ctx,
+        prompt,
+        currentModel(this.ctx),
+        controller.signal,
+        Math.max(firstPredict, 196),
+        void 0,
+        CFG.inlineCtxCandidates()
+      );
+      INLINE_CACHE.set(cacheId, { at: now, text: raw3 });
+      const cleaned3 = shapeInlineOutput(raw3, suffix, lang, currentLeft);
+      if (cleaned3) {
+        return new vscode.InlineCompletionList([
+          new vscode.InlineCompletionItem(cleaned3, new vscode.Range(pos, pos))
+        ]);
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e ?? "");
+      if (!controller.signal.aborted && !/aborted/i.test(msg)) {
+        info(`Inline pass3 failed: ${msg}`);
+      }
+    }
+    return;
+  }
+};
+var CURSOR_MARK = "\u27E6CURSOR\u27E7";
+function buildWholeFileLinePrompt(ctx, doc, pos, wholeLineBlank, aggressive) {
+  const lang = doc.languageId;
+  const fullText = doc.getText();
+  const offset = doc.offsetAt(pos);
+  const withCursor = fullText.slice(0, offset) + CURSOR_MARK + fullText.slice(offset);
+  const currentLine = doc.lineAt(pos.line).text;
+  const currentLeft = currentLine.slice(0, pos.character);
+  const endLine = new vscode.Position(pos.line, currentLine.length);
+  const suffixRange = new vscode.Range(pos, endLine);
+  const suffix = doc.getText(suffixRange);
+  let prevNonEmpty = "";
+  for (let L = pos.line - 1; L >= Math.max(0, pos.line - 12); L--) {
+    const t = doc.lineAt(L).text;
+    if (t.trim().length > 0) {
+      prevNonEmpty = t;
+      break;
+    }
+  }
+  const system = `You are a ${lang} code completion engine. You will receive the ENTIRE file with a cursor marker ${CURSOR_MARK}. Return only the characters needed to complete the CURRENT LINE after the cursor. No backticks. No explanations. Do not repeat characters already before the cursor, and do not duplicate text that already exists after the cursor on the same line.`;
+  const user = `LANGUAGE: ${lang}
+` + (prevNonEmpty ? `PREVIOUS NON-EMPTY LINE: ${prevNonEmpty}
+` : "") + `TASK: Output ONLY the rest of the current line after ${CURSOR_MARK}. Do not include newline characters.
+` + (aggressive ? `AGGRESSIVE MODE: If your first token would be a newline, emit the first meaningful code tokens for this new line (still no newline in output).
+` : ``) + (wholeLineBlank ? `NOTE: The current line is empty. Propose the next likely code tokens for this file/language on this new line (no newline in output).
+` : ``) + (suffix ? `UPCOMING TEXT ON THIS LINE (do not duplicate):
+${suffix}
+` : "") + `---
+FILE CONTENTS WITH CURSOR:
+${withCursor}`;
+  const cacheId = cacheKey(
+    currentModel(ctx),
+    lang,
+    withCursor.slice(Math.max(0, offset - 1500), offset) + "|" + currentLeft + (wholeLineBlank ? "|BLANK" : "") + (aggressive ? "|AGG" : "")
+  );
+  return {
+    prompt: `${system}
+
+${user}`,
+    suffix,
+    cacheId,
+    lang,
+    currentLeft
+  };
+}
+function buildStopsForInline() {
+  return ["\r\n", "\n", "\u2028", "\u2029"];
+}
+function lcp(a, b) {
+  const L = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < L && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return a.slice(0, i);
+}
+function stripEcho(left, suggestion) {
+  const max = Math.min(64, left.length, suggestion.length);
+  for (let k = max; k > 0; k--) {
+    const suf = left.slice(-k);
+    if (suggestion.startsWith(suf)) return suggestion.slice(k);
+  }
+  return suggestion;
+}
+function normalizeWeirdQuotes(s) {
+  if (/[“”‘’•…]/.test(s)) {
+    return s.replace(/[“”‘’•…]/g, (ch) => ({ "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'", "\u2022": "*", "\u2026": "..." })[ch] || ch);
+  }
+  return s;
+}
+function shapeInlineOutput(raw, suffix, _lang, currentLeft) {
+  let text = (raw || "").replace(/^```[\w-]*\s*/g, "").replace(/```$/g, "");
+  text = text.replace(/^[\r\n]+/, "");
+  const nl = text.indexOf("\n");
+  if (nl >= 0) text = text.slice(0, nl);
+  text = normalizeWeirdQuotes(text);
+  text = stripEcho(currentLeft, text);
+  const trimmedEnd = text.replace(/[ \t]+$/g, "");
+  const overlap = lcp(trimmedEnd, (suffix || "").trimStart());
+  if (overlap.length >= trimmedEnd.length) return "";
+  if (!trimmedEnd || /\n/.test(trimmedEnd)) return "";
+  return trimmedEnd;
+}
+var INLINE_CACHE = /* @__PURE__ */ new Map();
+var INLINE_CACHE_TTL_MS = 2e3;
+function cacheKey(model, lang, sig) {
+  const tail = sig.slice(-2e3);
+  return `${model}::${lang}::${tail}`;
+}
+function buildChatPrompt(history, userText, contextBlock) {
+  const preamble = `${SYSTEM_RULES}
+
+`;
+  const items = [...history, { role: "user", content: userText }];
+  const acc = [];
+  let total = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const len = items[i].content.length + 12;
+    if (total + len > CHAT_MEMORY_BUDGET) break;
+    acc.push(items[i]);
+    total += len;
+  }
+  acc.reverse();
+  let prompt = preamble;
+  if (contextBlock) prompt += `Context:
+${contextBlock}
+
+`;
+  for (const m of acc) {
+    const tag = m.role === "user" ? "User" : "Assistant";
+    prompt += `${tag}:
+${m.content}
+
+`;
+  }
+  prompt += "Assistant:\n";
+  return prompt;
+}
+function getHtml({
+  nonce,
+  csp,
+  models,
+  selected
+}) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="
+    default-src 'none';
+    img-src ${csp} data:;
+    style-src 'nonce-${nonce}';
+    script-src 'nonce-${nonce}';
+    connect-src ${csp} http: https:;
+  " />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Argon</title>
+  <style nonce="${nonce}">
+    :root{
+      --bg: var(--vscode-editor-background);
+      --fg: var(--vscode-editor-foreground);
+      --muted: var(--vscode-descriptionForeground);
+      --panel: var(--vscode-editorWidget-background);
+      --border: var(--vscode-editorWidget-border);
+      --btn: var(--vscode-button-background);
+      --btn-fg: var(--vscode-button-foreground);
+      --input-bg: var(--vscode-input-background);
+      --input-fg: var(--vscode-input-foreground);
+      --input-border: var(--vscode-input-border);
+      --bubble-user: rgba(88,101,242,.95);
+      --bubble-user-fg: #fff;
+      --bubble-bot: var(--vscode-editor-background); /* restored */
+
+      /* Code palette (for code + assistant code panels only) */
+      --code-bg: #0f111a;
+      --code-fg: #e6edf3;
+      --code-border: rgba(255,255,255,.08);
+      --code-shadow: 0 6px 18px rgba(0,0,0,.35);
+      --gutter-fg: rgba(230,237,243,.45);
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%}
+    body{margin:0;background:var(--bg);color:var(--fg);display:flex;justify-content:center;min-height:100vh;}
+    .container{width:100%;max-width:960px;display:flex;flex-direction:column;height:100vh;}
+
+    /* Chat list area */
+    #chat{
+      flex:1; overflow-y:auto; overflow-x:hidden; padding:16px;
+      background:var(--panel); border-bottom:1px solid var(--border); white-space:normal;
+    }
+
+    /* Bubbles (restored colors) */
+    .msg{display:block; margin:10px 0;}
+    .me{display:flex; justify-content:flex-end;}
+    .bot{display:flex; justify-content:flex-start;}
+
+    .bubble{
+      padding:10px 12px; border-radius:14px; max-width:820px;
+      box-shadow:0 1px 0 rgba(0,0,0,.08);
+      overflow-wrap:anywhere; word-break:break-word;
+    }
+
+    /* User bubble = bluish (original) */
+    .me .bubble{
+      background:var(--bubble-user);
+      color:var(--bubble-user-fg);
+    }
+
+    /* Assistant bubble = editor background (original), not black */
+    .bot .bubble{
+      background:var(--bubble-bot);
+      border:1px solid var(--border);
+      color:var(--fg);
+    }
+
+    .md { line-height:1.6; }
+    .md p{margin:.6em 0}
+    .md h1,.md h2,.md h3{margin:.8em 0 .4em 0}
+    .md h1{font-size:1.35rem}
+    .md h2{font-size:1.2rem}
+    .md h3{font-size:1.05rem}
+    .md ul,.md ol{margin:.4em 0 .6em 1.1em;padding-left:1.1em}
+    .md li{margin:.25em 0}
+    .md a{color:inherit;text-decoration:underline dotted}
+    .md code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:rgba(127,127,127,.12);padding:0 .35em;border-radius:4px}
+
+    .codewrap{position:relative;border:1px solid var(--code-border);border-radius:12px;background:var(--code-bg);color:var(--code-fg);box-shadow:var(--code-shadow);overflow:hidden;max-width:100%;display:block;}
+    .codehdr{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid var(--code-border);background:transparent;}
+    .hdr-left{display:flex;gap:6px;align-items:center;}
+    .tag{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;opacity:.85;border:1px solid var(--code-border);padding:2px 8px;border-radius:999px;letter-spacing:.2px;}
+    .codeactions{display:flex;gap:6px}
+    .copybtn{height:26px;padding:0 10px;border-radius:6px;border:1px solid var(--code-border);background:transparent;color:var(--code-fg);cursor:pointer;opacity:.95;}
+    .copybtn:hover{opacity:1}
+
+    .codegrid{display:grid;grid-template-columns:max-content 1fr;}
+    .gutter{
+      user-select:none;
+      color:var(--gutter-fg);
+      padding:14px 10px 14px 12px;
+      border-right:1px solid var(--code-border);
+      white-space:pre;
+      text-align:right;
+      min-width:2.5em;
+      background:var(--code-bg);
+      overflow-y:hidden;overflow-x:hidden;
+      font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+      font-size:12.8px;
+      line-height:1.45;
+      letter-spacing:.2px;
+    }
+    .codewrap pre {
+      margin:0;
+      padding:14px 12px;
+      border:none;
+      border-radius:0;
+      white-space:pre;
+      overflow:auto;
+      background:transparent;  /* remove grey fill */
+    }
+
+    .codewrap code{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.8px;line-height:1.45;letter-spacing:.2px;tab-size:4;color:var(--code-fg);}
+
+    #bar{position:sticky;bottom:0;z-index:2;background:linear-gradient(180deg,rgba(0,0,0,0) 0%,var(--bg) 40%);padding:14px 10px;}
+    /* Prompt bar uses editor colors (not black) */
+    .bar-inner{display:flex;gap:8px;align-items:flex-end;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:8px;}
+    #model{min-width:180px;max-width:280px;height:32px;background:var(--input-bg);color:var(--input-fg);border:1px solid var(--input-border);border-radius:8px;padding:0 8px;}
+    #q{flex:1;max-height:160px;min-height:40px;resize:vertical;background:var(--input-bg);color:var(--input-fg);border:1px solid var(--input-border);border-radius:10px;padding:10px 12px;line-height:1.35;white-space:pre-wrap;overflow-wrap:anywhere;}
+    .btn{height:32px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:var(--btn);color:var(--btn-fg);cursor:pointer;}
+    .btn.secondary{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);}
+
+    .sources{margin:8px 0 0 0; padding:8px 10px; border-left:3px solid var(--code-border); color:var(--gutter-fg); font-size:12.5px; display:block;}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div id="chat"></div>
+    <div id="bar">
+      <div class="bar-inner">
+        <select id="model" title="Model"><option>(loading models\u2026)</option></select>
+        <textarea id="q" rows="1" placeholder="Ask about your code\u2026"></textarea>
+        <button id="send" class="btn">Send</button>
+        <button id="stop" class="btn secondary" style="display:none">Stop</button>
+      </div>
+    </div>
+  </div>
+
+  <script nonce="${nonce}">
+    function esc(str){return String(str).replace(/[&<>"']/g,function(c){return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])});}
+    function mdStrong(s){ s = s.replace(/\\*\\*([^\\n*][\\s\\S]*?)\\*\\*/g,'<strong>$1</strong>'); s = s.replace(/__([^\\n_][\\s\\S]*?)__/g,'<strong>$1</strong>'); return s; }
+    function mdEm(s){ s = s.replace(/(^|[^*])\\*([^\\s*][^*]*?)\\*(?!\\*)/g,'$1<em>$2</em>'); s = s.replace(/(^|[^_])_([^\\s_][^_]*?)_(?!_)/g,'$1<em>$2</em>'); return s; }
+    function mdInlineCode(s){ var BT=String.fromCharCode(96); var re=new RegExp(BT+'([^'+BT+'\\\\n]+)'+BT,'g'); return s.replace(re,'<code>$1</code>'); }
+    function applyInline(s){ return mdInlineCode(mdEm(mdStrong(s))); }
+
+    function codePanelHtml(idCode,idPre,idGut,lang,initial){
+      var chips = '<span class="tag">code</span>' + (lang ? ' <span class="tag">'+esc(lang)+'</span>' : '');
+      return '<div class="codewrap" data-lang="'+esc(lang||'')+'">'+
+        '<div class="codehdr"><div class="hdr-left">'+chips+'</div>'+
+        '<div class="codeactions">'+
+          '<button class="copybtn" data-target="'+idCode+'">Copy</button>'+
+        '</div></div>'+
+        '<div class="codegrid">'+
+          '<div class="gutter" id="'+idGut+'">1</div>'+
+          '<pre id="'+idPre+'"><code id="'+idCode+'">'+esc(initial||'')+'</code></pre>'+
+        '</div>'+
+      '</div>';
+    }
+
+    // Ordered-list rendering with preserved numbering
+    function renderMD(md){
+      md = (md||'').replace(/\\r/g,'');
+      const lines = md.split('\\n');
+      let html = '';
+      let inOL=false, inUL=false, olLiOpen=false, currentStart=1;
+
+      function closeUL(){ if(inUL){ html+='</ul>'; inUL=false; } }
+      function closeOL(){
+        if(olLiOpen){ html+='</li>'; olLiOpen=false; }
+        if(inOL){ html+='</ol>'; inOL=false; currentStart=1; }
+      }
+
+      for(let raw of lines){
+        if(/^\\s*$/.test(raw)){
+          if(inOL && olLiOpen){ html+='<br>'; }
+          continue;
+        }
+
+        let m = raw.match(/^\\s*(#{1,6})\\s+(.+)$/);
+        if(m){
+          closeOL(); closeUL();
+          var lvl=m[1].length;
+          html+='<h'+lvl+'>'+applyInline(esc(m[2]))+'</h'+lvl+'>';
+          continue;
+        }
+
+        m = raw.match(/^\\s*(\\d+)\\.\\s+(.+)$/);
+        if(m){
+          const n = parseInt(m[1],10);
+          const body = m[2];
+          closeUL();
+
+          if(!inOL){
+            currentStart = n || 1;
+            html += (currentStart !== 1) ? '<ol start="'+currentStart+'">' : '<ol>';
+            inOL = true;
+          }
+
+          if(olLiOpen){ html+='</li>'; }
+          html += '<li value="'+n+'">'+applyInline(esc(body));
+          olLiOpen = true;
+          continue;
+        }
+
+        m = raw.match(/^\\s*[-*+\u2022]\\s+(.+)$/);
+        if(m){
+          closeOL();
+          if(!inUL){ html+='<ul>'; inUL=true; }
+          html += '<li>'+applyInline(esc(m[1]))+'</li>';
+          continue;
+        }
+
+        closeOL(); closeUL();
+        html += '<p>'+applyInline(esc(raw))+'</p>';
+      }
+
+      closeOL(); closeUL();
+      return html || '<p></p>';
+    }
+
+    var vscode=acquireVsCodeApi();
+    var chat=document.getElementById('chat');
+    var modelSel=document.getElementById('model');
+    var q=document.getElementById('q');
+    var sendBtn=document.getElementById('send');
+    var stopBtn=document.getElementById('stop');
+
+    // ---- Free scroll: only auto-follow when user stays near bottom ----
+    var autoFollow = true;
+    function computeAutoFollow(){
+      var nearBottom = (chat.scrollTop + chat.clientHeight) >= (chat.scrollHeight - 24);
+      autoFollow = nearBottom;
+    }
+    chat.addEventListener('scroll', computeAutoFollow);
+    function scrollToEnd(){ if(autoFollow) chat.scrollTop = chat.scrollHeight; }
+
+    (function init(){
+      var provided=${JSON.stringify(models)}; var selected=${JSON.stringify(selected)};
+      if(provided&&provided.length){
+        modelSel.innerHTML=provided.map(function(m){var s=m===selected?' selected':'';return '<option'+s+'>'+esc(m)+'</option>';}).join('');
+      } else {
+        modelSel.innerHTML='<option value="">(loading models\u2026)</option>';
+      }
+      vscode.postMessage({type:'ready'});
+      // If models still not injected, ask again a couple times.
+      var tries=0; var iv=setInterval(function(){
+        tries++; if(tries>6) { clearInterval(iv); return; }
+        vscode.postMessage({ type: 'refreshModels' });
+      }, 700);
+      setTimeout(function(){ clearInterval(iv); }, 5000);
+    })();
+
+    var state='text', buf='';
+    var textNode=null, textRaw='';
+    var codeNode=null, codePre=null, codeGut=null, codeAccum='', codeLang='';
+    var BT=String.fromCharCode(96), FENCE=BT+BT+BT;
+
+    function fencePrefixAtEnd(s){
+      var n=0,L=s.length;
+      if (L>=1 && s.charCodeAt(L-1)===96) n=1;
+      if (L>=2 && s.charCodeAt(L-1)===96 && s.charCodeAt(L-2)===96) n=2;
+      return n;
+    }
+
+    function ensureText(){
+      if(textNode) return;
+      var wrap=document.createElement('div'); wrap.className='msg bot';
+      var bubble=document.createElement('div'); bubble.className='bubble md'; bubble.innerHTML='';
+      wrap.appendChild(bubble); chat.appendChild(wrap); textNode=bubble; textRaw='';
+    }
+    function appendText(seg){ if(!seg) return; ensureText(); textRaw += seg; textNode.innerHTML = renderMD(textRaw); scrollToEnd(); }
+
+    function startCode(lang){
+      var msg=document.createElement('div'); msg.className='msg bot';
+      var idC='code_'+Math.random().toString(36).slice(2), idP='pre_'+Math.random().toString(36).slice(2), idG='gut_'+Math.random().toString(36).slice(2);
+      msg.innerHTML = codePanelHtml(idC,idP,idG,lang,'');
+      chat.appendChild(msg);
+      codeNode=document.getElementById(idC);
+      codePre=document.getElementById(idP);
+      codeGut=document.getElementById(idG);
+      codeAccum=''; codeLang=lang||'';
+      updateGutter();
+      scrollToEnd();
+      textNode=null; textRaw='';
+    }
+    function updateGutter(){
+      if(!codeGut) return;
+      var n=(codeAccum.split('\\n').length)||1;
+      var s=''; for(var i=1;i<=n;i++){ s+=i+(i===n?'':'\\n'); }
+      codeGut.textContent=s;
+    }
+    function appendCode(seg){
+      if(!seg) return;
+      if(!codeNode) startCode(codeLang||'');
+      seg = seg.replace(/[\u201C\u201D\u2018\u2019\u2022\u2026]+/g, function(ch){ var map={"\u201C":'"',"\u201D":'"',"\u2018":"'","\u2019":"'","\u2022":"*","\u2026":"..."}; return map[ch] || ch; });
+      codeAccum+=seg; codeNode.textContent=codeAccum; updateGutter(); scrollToEnd();
+    }
+    function endCode(){ codeNode=null; codePre=null; codeGut=null; codeAccum=''; codeLang=''; }
+
+    function processTextState(){
+      var open = buf.indexOf(FENCE);
+      if(open !== -1){
+        var before = buf.slice(0, open);
+        appendText(before);
+
+        var j=open+FENCE.length;
+        var nl=buf.indexOf('\\n', j);
+        var header = (nl===-1) ? buf.slice(j) : buf.slice(j, nl);
+        var lang = String(header||'').trim().split(/[\\s{]/)[0].toLowerCase();
+
+        startCode(lang);
+
+        if(nl===-1){
+          buf=''; state='codeHeader'; return true;
+        }
+        buf = buf.slice(nl+1);
+        state='code'; return true;
+      }
+      var hold = fencePrefixAtEnd(buf);
+      if (buf.length - hold > 0){
+        appendText(buf.slice(0, buf.length - hold));
+        buf = buf.slice(buf.length - hold);
+      }
+      return false;
+    }
+
+    function processCodeHeaderState(){
+      var nl=buf.indexOf('\\n');
+      if(nl===-1) return false;
+      buf = buf.slice(nl+1);
+      state='code';
+      return true;
+    }
+
+    function processCodeState(){
+      var close = buf.indexOf(FENCE);
+      if(close !== -1){
+        appendCode(buf.slice(0, close));
+        var after = buf.slice(close + FENCE.length);
+        if(after.indexOf("\\r\\n")===0) after = after.slice(2);
+        else if(after.indexOf("\\n")===0) after = after.slice(1);
+        buf = after;
+        endCode();
+        state='text';
+        return true;
+      }
+      var hold = fencePrefixAtEnd(buf);
+      if (buf.length - hold > 0){
+        appendCode(buf.slice(0, buf.length - hold));
+        buf = buf.slice(buf.length - hold);
+      }
+      return false;
+    }
+
+    function processDelta(d){
+      buf += d;
+      for(;;){
+        if(state==='text'){
+          if(!processTextState()) break;
+        } else if(state==='codeHeader'){
+          if(!processCodeHeaderState()) break;
+        } else {
+          if(!processCodeState()) break;
+        }
+      }
+    }
+
+    function finalizeStream(){
+      for(;;){
+        if(state==='text'){
+          if(buf){ appendText(buf); buf=''; }
+          break;
+        } else if(state==='codeHeader'){
+          state='code';
+        } else {
+          var close = buf.indexOf(FENCE);
+          if(close !== -1){
+            appendCode(buf.slice(0, close));
+            var after = buf.slice(close + FENCE.length);
+            if(after.indexOf("\\r\\n")===0) after = after.slice(2);
+            else if(after.indexOf("\\n")===0) after = after.slice(1);
+            endCode();
+            state='text';
+            buf = after;
+            continue;
+          } else {
+            if(buf){ appendCode(buf); buf=''; }
+            endCode();
+            state='text';
+            continue;
+          }
+        }
+      }
+    }
+
+    var streaming=false;
+    function setStreaming(b){streaming=b;sendBtn.style.display=b?'none':'inline-block';stopBtn.style.display=b?'inline-block':'none';}
+
+    function send(){
+      if(streaming) return;
+      var text=q.value.trim(); if(!text) return;
+      var model=modelSel.value||''; q.value='';
+
+      var user=document.createElement('div'); user.className='msg me';
+      user.innerHTML='<div class="bubble md">'+renderMD(text)+'</div>'; chat.appendChild(user);
+
+      state='text'; buf=''; textNode=null; textRaw=''; endCode();
+      setStreaming(true);
+      vscode.postMessage({ type:'ask', text, model });
+      // follow only if you're already near bottom
+      computeAutoFollow(); scrollToEnd();
+    }
+
+    q.addEventListener('keydown', function(e){ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
+    document.getElementById('send').addEventListener('click', send);
+    document.getElementById('stop').addEventListener('click', function(){ vscode.postMessage({ type:'stop' }); });
+
+    modelSel.addEventListener('change', function(){ vscode.postMessage({ type:'modelChanged', model:modelSel.value }); });
+    q.addEventListener('input', function(){ q.style.height='auto'; q.style.height=Math.min(q.scrollHeight,160)+'px'; });
+
+    // --- WORKING COPY BUTTON (no TS-only casts) ---
+    document.addEventListener('click', function(e){
+      var t = e.target;
+      if(!t || !('classList' in t)) return;
+      var el = t;
+      if(el.classList.contains('copybtn')){
+        var id=el.getAttribute('data-target'); if(!id) return;
+        var node=document.getElementById(id); if(!node) return;
+        var txt=node.textContent||'';
+        if(navigator.clipboard && typeof navigator.clipboard.writeText==='function'){
+          navigator.clipboard.writeText(txt).then(function(){
+            var old=el.textContent; el.textContent='Copied'; el.classList.add('copied');
+            setTimeout(function(){ el.textContent=old||'Copy'; el.classList.remove('copied'); }, 1200);
+          }).catch(function(){
+            var ta=document.createElement('textarea'); ta.value=txt; ta.style.position='fixed'; ta.style.left='-9999px'; document.body.appendChild(ta);
+            ta.select(); try{ document.execCommand('copy'); }catch{} document.body.removeChild(ta);
+          });
+        }
+      }
+    });
+
+    function setSourcesBar(arr){
+      var olds = document.querySelectorAll('.sources');
+      olds.forEach(function(n){ n.remove(); });
+      if(!arr || !arr.length) return;
+      var s = document.createElement('div'); s.className='sources';
+      var html = '<strong>Sources:</strong> ';
+      html += arr.map(function(r){ return '['+r.id+'] '+esc(r.file)+':'+r.lines[0]+'-'+r.lines[1]; }).join(' \xB7 ');
+      s.innerHTML = html;
+      chat.appendChild(s);
+      scrollToEnd();
+    }
+
+    window.addEventListener('message', function(e){
+      var msg=e.data||{};
+      if(msg.type==='models'){
+        var list=msg.models||[], sel=msg.selected||'';
+        if(list.length){
+          modelSel.innerHTML=list.map(function(m){var s=m===sel?' selected':''; return '<option'+s+'>'+esc(m)+'</option>';}).join('');
+        } else {
+          modelSel.innerHTML='<option value="">(no models found \u2013 is Ollama running on localhost:11434?)</option>';
+        }
+      }
+      if(msg.type==='chunk'){ processDelta(msg.text||''); }
+      if(msg.type==='end'){
+        finalizeStream();
+        setStreaming(false);
+        state='text'; textNode=null; textRaw=''; endCode(); buf='';
+      }
+      if(msg.type==='error'){
+        setStreaming(false);
+        var err=document.createElement('div'); err.className='msg bot';
+        err.innerHTML='<div class="bubble md"><span class="muted">'+(msg.text||'Error')+'</span></div>';
+        chat.appendChild(err);
+        state='text'; buf=''; textNode=null; textRaw=''; endCode();
+      }
+      if(msg.type==='sourcesReplace'){ setSourcesBar(msg.sources||[]); }
+    });
+  </script>
+</body>
+</html>`;
+}
+async function openChatPanel(context) {
+  const panel = vscode.window.createWebviewPanel(
+    "argonChat",
+    "Argon Ollama Chat",
+    { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+    { enableScripts: true, retainContextWhenHidden: true }
+  );
+  const nonce = getNonce();
+  const csp = panel.webview.cspSource;
+  void ensureIndex(context);
+  const selected = currentModel(context) || "";
+  panel.webview.html = getHtml({ nonce, csp, models: [], selected });
+  (async () => {
+    try {
+      const { models } = await autodetectEndpointAndModels(context);
+      if (!currentModel(context) && models.length) setCurrentModel(context, models[0]);
+      panel.webview.postMessage({
+        type: "models",
+        models,
+        selected: currentModel(context)
+      });
+    } catch {
+    }
+  })();
+  let cancel = null;
+  const history = [];
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (msg?.type === "ready") {
+      (async () => {
+        const { models } = await autodetectEndpointAndModels(context).catch(() => ({ models: [] }));
+        if (!currentModel(context) && models.length) setCurrentModel(context, models[0]);
+        panel.webview.postMessage({
+          type: "models",
+          models,
+          selected: currentModel(context)
+        });
+      })();
+      return;
+    }
+    if (msg?.type === "ask") {
+      const { text, model } = msg;
+      if (model) setCurrentModel(context, model);
+      let gathered = await gatherFromAdjacent(panel);
+      if (!gathered.contextBlock) gathered = await gatherFallback(context, text);
+      const prompt = buildChatPrompt(history, text, gathered.contextBlock);
+      let stopped = false;
+      cancel = () => {
+        stopped = true;
+        panel.webview.postMessage({ type: "end" });
+      };
+      history.push({ role: "user", content: text });
+      let assistantAccum = "";
+      try {
+        let lastErr = null;
+        const modelToUse = model || currentModel(context);
+        const ep = getActiveEndpoint(context);
+        for (const numCtx of CTX_CANDIDATES) {
+          try {
+            const body = { model: modelToUse, prompt, stream: true, options: { ...baseGenOptions(4096), num_ctx: numCtx } };
+            const u = new import_url.URL(`${ep}/api/generate`);
+            const mod = u.protocol === "https:" ? https : http;
+            await new Promise((resolve, reject) => {
+              const req = mod.request(
+                {
+                  method: "POST",
+                  hostname: u.hostname,
+                  port: u.port || (u.protocol === "https:" ? 443 : 80),
+                  path: u.pathname + u.search,
+                  headers: { "content-type": "application/json" },
+                  agent: agentFor(u)
+                },
+                (res) => {
+                  if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
+                    reject(new Error(`HTTP ${res.statusCode}`));
+                    res.resume();
+                    return;
+                  }
+                  res.setEncoding("utf8");
+                  res.on("data", (chunk) => {
+                    try {
+                      const parts = chunk.split("\n");
+                      for (const p of parts) {
+                        const s = p.trim();
+                        if (!s) continue;
+                        const j = JSON.parse(s);
+                        const delta = j?.response ?? "";
+                        if (stopped) return;
+                        if (delta) {
+                          assistantAccum += delta;
+                          panel.webview.postMessage({ type: "chunk", text: delta });
+                        }
+                      }
+                    } catch {
+                    }
+                  });
+                  res.on("end", resolve);
+                }
+              );
+              req.on("error", reject);
+              req.write(Buffer.from(JSON.stringify(body), "utf8"));
+              req.end();
+            });
+            lastErr = null;
+            break;
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (lastErr) throw lastErr;
+      } catch (e) {
+        panel.webview.postMessage({
+          type: "error",
+          text: `Request failed: ${e?.message ?? e}`
+        });
+      } finally {
+        if (assistantAccum.trim())
+          history.push({ role: "assistant", content: assistantAccum });
+        panel.webview.postMessage({
+          type: "sourcesReplace",
+          sources: gathered.citations
+        });
+        panel.webview.postMessage({ type: "end" });
+        cancel = null;
+      }
+    } else if (msg?.type === "stop" && cancel) {
+      cancel();
+      cancel = null;
+    } else if (msg?.type === "modelChanged") {
+      setCurrentModel(context, msg.model);
+    } else if (msg?.type === "refreshModels") {
+      const ms = await (async () => {
+        const { models } = await autodetectEndpointAndModels(context);
+        return models;
+      })().catch(() => []);
+      panel.webview.postMessage({
+        type: "models",
+        models: ms,
+        selected: currentModel(context)
+      });
+    }
+  });
+}
+function getNonce() {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let v = "";
+  for (let i = 0; i < 16; i++)
+    v += chars.charAt(Math.floor(Math.random() * chars.length));
+  return v;
+}
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  activate,
+  deactivate
+});
