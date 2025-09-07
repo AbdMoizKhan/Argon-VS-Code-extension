@@ -1,12 +1,4 @@
 
-
-* **Collapsible sections** using `<details><summary>…</summary>…</details>`
-* **Callout bubbles** (GitHub-flavored Markdown) using `> [!NOTE]`, `> [!TIP]`, etc.
-* **Checklist steps** with `- [ ]` task lists
-* (Optional) **Badges** via shields.io
-
-
-
 ---
 
 # README.md
