@@ -191,7 +191,6 @@ npx vsce package
 # Install in VS Code: Extensions → … → Install from VSIX…
 ```
 
----
 
 # End of README.md
 
